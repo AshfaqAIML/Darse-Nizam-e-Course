@@ -22,12 +22,18 @@ export const dynamic = "force-dynamic";
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
 const VALID_BOOK_ID = /^[a-zA-Z0-9_-]{1,120}$/;
 const MAX_LECTURES_PER_BOOK = 200;
+const MAX_BATCH_UPDATES = 50;
 
 interface ResourcesPatch {
   arabic_matn_pdf?: Partial<PdfAsset>;
   urdu_sharh_pdf?: Partial<PdfAsset>;
   lectures?: LectureResource[];
   past_papers_pdf?: string | Partial<PdfAsset> | null;
+}
+
+interface NormalizedBookUpdate {
+  bookId: string;
+  patch: ResourcesPatch;
 }
 
 class BookNotFoundError extends Error {
@@ -149,10 +155,11 @@ function validatePdfAssetPatch(
 }
 
 function validateLectures(
-  raw: unknown
+  raw: unknown,
+  prefix = "lectures"
 ): { ok: true; value: LectureResource[] } | { ok: false; error: string } {
   if (!Array.isArray(raw)) {
-    return { ok: false, error: "lectures must be an array." };
+    return { ok: false, error: `${prefix} must be an array.` };
   }
   if (raw.length > MAX_LECTURES_PER_BOOK) {
     return {
@@ -166,7 +173,7 @@ function validateLectures(
   for (let i = 0; i < raw.length; i += 1) {
     const entry = raw[i];
     if (typeof entry !== "object" || entry === null) {
-      return { ok: false, error: `lectures[${i}] must be an object.` };
+      return { ok: false, error: `${prefix}[${i}] must be an object.` };
     }
     const record = entry as Record<string, unknown>;
 
@@ -177,12 +184,12 @@ function validateLectures(
     const url = typeof record.url === "string" ? record.url.trim() : "";
 
     if (!title) {
-      return { ok: false, error: `lectures[${i}].title is required.` };
+      return { ok: false, error: `${prefix}[${i}].title is required.` };
     }
     if (!url || !isSafeHttpUrlOrNull(url)) {
       return {
         ok: false,
-        error: `lectures[${i}].url must be a valid http:// or https:// URL.`,
+        error: `${prefix}[${i}].url must be a valid http:// or https:// URL.`,
       };
     }
 
@@ -196,7 +203,7 @@ function validateLectures(
       ) {
         return {
           ok: false,
-          error: `lectures[${i}].total_lessons must be a non-negative integer or null.`,
+          error: `${prefix}[${i}].total_lessons must be a non-negative integer or null.`,
         };
       }
       totalLessons = record.total_lessons;
@@ -214,21 +221,24 @@ function validateLectures(
   return { ok: true, value: normalized };
 }
 
-function validateRequestPayload(raw: unknown):
-  | { ok: true; bookId: string; patch: ResourcesPatch; commitMessage?: string }
+function validateSingleBookUpdate(
+  raw: unknown,
+  label: string
+):
+  | { ok: true; value: NormalizedBookUpdate }
   | { ok: false; error: string } {
   if (typeof raw !== "object" || raw === null) {
-    return { ok: false, error: "Request body must be a JSON object." };
+    return { ok: false, error: `${label} must be a JSON object.` };
   }
 
   const record = raw as Record<string, unknown>;
   const bookId = typeof record.bookId === "string" ? record.bookId.trim() : "";
   if (!VALID_BOOK_ID.test(bookId)) {
-    return { ok: false, error: "Invalid or missing bookId." };
+    return { ok: false, error: `Invalid or missing ${label}.bookId.` };
   }
 
   if (typeof record.resources !== "object" || record.resources === null) {
-    return { ok: false, error: "resources object is required." };
+    return { ok: false, error: `${label}.resources object is required.` };
   }
 
   const rawResources = record.resources as Record<string, unknown>;
@@ -238,7 +248,7 @@ function validateRequestPayload(raw: unknown):
   if ("arabic_matn_pdf" in rawResources && rawResources.arabic_matn_pdf !== undefined) {
     const validated = validatePdfAssetPatch(
       rawResources.arabic_matn_pdf,
-      "resources.arabic_matn_pdf"
+      `${label}.resources.arabic_matn_pdf`
     );
     if (!validated.ok) return validated;
     patch.arabic_matn_pdf = validated.value;
@@ -248,7 +258,7 @@ function validateRequestPayload(raw: unknown):
   if ("urdu_sharh_pdf" in rawResources && rawResources.urdu_sharh_pdf !== undefined) {
     const validated = validatePdfAssetPatch(
       rawResources.urdu_sharh_pdf,
-      "resources.urdu_sharh_pdf"
+      `${label}.resources.urdu_sharh_pdf`
     );
     if (!validated.ok) return validated;
     patch.urdu_sharh_pdf = validated.value;
@@ -256,7 +266,10 @@ function validateRequestPayload(raw: unknown):
   }
 
   if ("lectures" in rawResources && rawResources.lectures !== undefined) {
-    const validated = validateLectures(rawResources.lectures);
+    const validated = validateLectures(
+      rawResources.lectures,
+      `${label}.resources.lectures`
+    );
     if (!validated.ok) return validated;
     patch.lectures = validated.value;
     hasField = true;
@@ -271,12 +284,15 @@ function validateRequestPayload(raw: unknown):
       if (!isSafeHttpUrlOrNull(trimmed) && !isSafeRelativeAssetPath(trimmed)) {
         return {
           ok: false,
-          error: "resources.past_papers_pdf must be a valid URL or safe relative path.",
+          error: `${label}.resources.past_papers_pdf must be a valid URL or safe relative path.`,
         };
       }
       patch.past_papers_pdf = trimmed || null;
     } else {
-      const validated = validatePdfAssetPatch(value, "resources.past_papers_pdf");
+      const validated = validatePdfAssetPatch(
+        value,
+        `${label}.resources.past_papers_pdf`
+      );
       if (!validated.ok) return validated;
       patch.past_papers_pdf = validated.value;
     }
@@ -286,17 +302,55 @@ function validateRequestPayload(raw: unknown):
   if (!hasField) {
     return {
       ok: false,
-      error:
-        "Provide at least one resource field to update (arabic_matn_pdf, urdu_sharh_pdf, lectures, past_papers_pdf).",
+      error: `${label} must provide at least one resource field to update (arabic_matn_pdf, urdu_sharh_pdf, lectures, past_papers_pdf).`,
     };
   }
 
+  return { ok: true, value: { bookId, patch } };
+}
+
+function validateRequestPayload(raw: unknown):
+  | {
+      ok: true;
+      mode: "single" | "batch";
+      updates: NormalizedBookUpdate[];
+      commitMessage?: string;
+    }
+  | { ok: false; error: string } {
+  if (typeof raw !== "object" || raw === null) {
+    return { ok: false, error: "Request body must be a JSON object." };
+  }
+
+  const record = raw as Record<string, unknown>;
   const commitMessage =
     typeof record.commitMessage === "string" && record.commitMessage.trim().length > 0
       ? record.commitMessage.replace(/[\r\n]+/g, " ").trim().slice(0, 180)
       : undefined;
 
-  return { ok: true, bookId, patch, commitMessage };
+  if (Array.isArray(record.updates)) {
+    if (record.updates.length === 0) {
+      return { ok: false, error: "updates array must not be empty." };
+    }
+    if (record.updates.length > MAX_BATCH_UPDATES) {
+      return {
+        ok: false,
+        error: `Cannot update more than ${MAX_BATCH_UPDATES} books in a single commit.`,
+      };
+    }
+
+    const updates: NormalizedBookUpdate[] = [];
+    for (let i = 0; i < record.updates.length; i += 1) {
+      const validated = validateSingleBookUpdate(record.updates[i], `updates[${i}]`);
+      if (!validated.ok) return validated;
+      updates.push(validated.value);
+    }
+
+    return { ok: true, mode: "batch", updates, commitMessage };
+  }
+
+  const single = validateSingleBookUpdate(raw, "request");
+  if (!single.ok) return single;
+  return { ok: true, mode: "single", updates: [single.value], commitMessage };
 }
 
 function mergePdfAsset(existing: PdfAsset, patch: Partial<PdfAsset>): PdfAsset {
@@ -381,34 +435,75 @@ function applyBookResourcesPatch(
   };
 }
 
-function buildDefaultCommitMessage(bookId: string, patch: ResourcesPatch): string {
-  const keys = Object.keys(patch);
+function applyMultipleBookPatches(
+  curriculum: CurriculumData,
+  updates: readonly NormalizedBookUpdate[]
+): { updatedCurriculum: CurriculumData; updatedBooks: CurriculumBook[] } {
+  let current = curriculum;
+  const updatedById = new Map<string, CurriculumBook>();
+
+  for (const update of updates) {
+    const applied = applyBookResourcesPatch(current, update.bookId, update.patch);
+    current = applied.updatedCurriculum;
+    updatedById.set(update.bookId, applied.updatedBook);
+  }
+
+  return {
+    updatedCurriculum: current,
+    updatedBooks: Array.from(updatedById.values()),
+  };
+}
+
+function buildDefaultCommitMessage(updates: readonly NormalizedBookUpdate[]): string {
+  if (updates.length > 1) {
+    const uniqueCount = new Set(updates.map((u) => u.bookId)).size;
+    return `chore(curriculum): bulk update resources for ${uniqueCount} books`;
+  }
+
+  const single = updates[0];
+  if (!single) return "chore(curriculum): update resources";
+
+  const keys = Object.keys(single.patch);
   if (keys.length === 1) {
     const key = keys[0];
     if (key === "arabic_matn_pdf") {
-      return patch.arabic_matn_pdf?.available === false
-        ? `chore(curriculum): update Matn PDF for ${bookId}`
-        : `chore(curriculum): attach Matn PDF for ${bookId}`;
+      return single.patch.arabic_matn_pdf?.available === false
+        ? `chore(curriculum): update Matn PDF for ${single.bookId}`
+        : `chore(curriculum): attach Matn PDF for ${single.bookId}`;
     }
     if (key === "urdu_sharh_pdf") {
-      return patch.urdu_sharh_pdf?.available === false
-        ? `chore(curriculum): update Sharh PDF for ${bookId}`
-        : `chore(curriculum): attach Sharh PDF for ${bookId}`;
+      return single.patch.urdu_sharh_pdf?.available === false
+        ? `chore(curriculum): update Sharh PDF for ${single.bookId}`
+        : `chore(curriculum): attach Sharh PDF for ${single.bookId}`;
     }
     if (key === "lectures") {
-      return `chore(curriculum): update lectures for ${bookId}`;
+      return `chore(curriculum): update lectures for ${single.bookId}`;
     }
     if (key === "past_papers_pdf") {
-      return `chore(curriculum): update past papers for ${bookId}`;
+      return `chore(curriculum): update past papers for ${single.bookId}`;
     }
   }
-  return `chore(curriculum): update resources for ${bookId}`;
+  return `chore(curriculum): update resources for ${single.bookId}`;
+}
+
+function buildGitHubActionableHint(error: GitHubApiError): string {
+  if (error.status === 401) {
+    return "GitHub rejected GITHUB_TOKEN (401 Unauthorized). Check that your Fine-Grained PAT has not expired or been revoked.";
+  }
+  if (error.status === 403) {
+    return "GitHub denied write access (403 Forbidden). Ensure your Fine-Grained PAT grants Contents: Read and Write on this repository.";
+  }
+  if (error.status === 404) {
+    return `GitHub returned 404 Not Found. Verify GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, and that ${CURRICULUM_FILE_PATH} exists on that branch.`;
+  }
+  return `GitHub commit failed: ${error.message}`;
 }
 
 /**
  * PATCH /api/curriculum/book (Admin Protected)
- * Updates one book's resources inside data/dars_e_nizami_curriculum.json and commits to GitHub.
- * Automatically retries once on 409 SHA conflicts by re-applying only this book's patch.
+ * Supports updating either a single book (`{ bookId, resources }`) or a batch of books
+ * (`{ updates: [{ bookId, resources }, ...] }`) in one consolidated GitHub commit.
+ * Automatically retries once on 409 SHA conflicts by re-applying the exact update set.
  */
 export async function PATCH(request: Request): Promise<NextResponse> {
   const auth = await requireAdminSession(request);
@@ -434,17 +529,17 @@ export async function PATCH(request: Request): Promise<NextResponse> {
 
   try {
     const config = getGitHubConfig();
-    const { bookId, patch } = validation;
+    const { mode, updates } = validation;
     const commitMessage =
-      validation.commitMessage ?? buildDefaultCommitMessage(bookId, patch);
+      validation.commitMessage ?? buildDefaultCommitMessage(updates);
 
     const latest = await getRepoJsonFile<CurriculumData>(CURRICULUM_FILE_PATH, {
       branch: config.branch,
       revalidateSeconds: 0,
     });
 
-    const initialApply = applyBookResourcesPatch(latest.data, bookId, patch);
-    let finalBook: CurriculumBook = initialApply.updatedBook;
+    const initialApply = applyMultipleBookPatches(latest.data, updates);
+    let finalBooks: CurriculumBook[] = initialApply.updatedBooks;
 
     const result = await updateRepoJsonFile<CurriculumData>(
       CURRICULUM_FILE_PATH,
@@ -454,18 +549,35 @@ export async function PATCH(request: Request): Promise<NextResponse> {
       {
         branch: config.branch,
         mergeOnConflict: (freshCurriculum) => {
-          const reapplied = applyBookResourcesPatch(freshCurriculum, bookId, patch);
-          finalBook = reapplied.updatedBook;
+          const reapplied = applyMultipleBookPatches(freshCurriculum, updates);
+          finalBooks = reapplied.updatedBooks;
           return reapplied.updatedCurriculum;
         },
       }
     );
 
+    if (mode === "single") {
+      const singleBook = finalBooks[0] ?? null;
+      return NextResponse.json(
+        {
+          updated: true,
+          bookId: updates[0]?.bookId ?? null,
+          book: singleBook,
+          books: finalBooks,
+          commitSha: result.commitSha,
+          commitUrl: result.commitUrl,
+          branch: result.branch,
+          retriedOnConflict: result.retriedOnConflict,
+        },
+        { status: 200, headers: NO_STORE_HEADERS }
+      );
+    }
+
     return NextResponse.json(
       {
         updated: true,
-        bookId,
-        book: finalBook,
+        updatedCount: finalBooks.length,
+        books: finalBooks,
         commitSha: result.commitSha,
         commitUrl: result.commitUrl,
         branch: result.branch,
@@ -489,7 +601,7 @@ export async function PATCH(request: Request): Promise<NextResponse> {
     if (error instanceof GitHubApiError) {
       const status = error.status >= 400 && error.status < 600 ? error.status : 502;
       return NextResponse.json(
-        { error: `GitHub commit failed: ${error.message}` },
+        { error: buildGitHubActionableHint(error) },
         { status, headers: NO_STORE_HEADERS }
       );
     }
