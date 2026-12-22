@@ -1,5 +1,6 @@
 "use client";
 
+import { useMemo } from "react";
 import {
   BookMarked,
   Menu,
@@ -7,12 +8,19 @@ import {
   Search,
   Sun,
 } from "lucide-react";
+import { SyncStatusBadge } from "@/components/ui/SyncStatusBadge";
+import { useStudyStore } from "@/store/useStudyStore";
 import { useUiStore } from "@/store/useUiStore";
-import { cn } from "@/lib/utils";
-import type { CompletionMetrics, ReadingTheme } from "@/types/curriculum";
+import { clampPercentage, cn } from "@/lib/utils";
+import type {
+  CompletionMetrics,
+  NavBookItem,
+  ReadingTheme,
+} from "@/types/curriculum";
 
 interface TopBarProps {
   overall: CompletionMetrics;
+  books?: NavBookItem[];
 }
 
 const THEME_OPTIONS: Array<{
@@ -26,13 +34,45 @@ const THEME_OPTIONS: Array<{
   { value: "dark", label: "Dark", title: "Low-Glare Dark Mode", icon: Moon },
 ];
 
-export function TopBar({ overall }: TopBarProps) {
+export function TopBar({ overall, books }: TopBarProps) {
   const { theme, setTheme, toggleSidebar, setSearchOpen } = useUiStore();
+  const progressByBook = useStudyStore((state) => state.progressByBook);
+
+  const liveOverall = useMemo(() => {
+    if (!books || books.length === 0) {
+      return {
+        completedBooks: overall.completedBooks,
+        totalBooks: overall.totalBooks,
+        weightedCompletionPct: overall.weightedCompletionPct,
+      };
+    }
+
+    let completedBooks = 0;
+    let weightedSum = 0;
+
+    for (const book of books) {
+      const override = progressByBook[book.id];
+      const status = override?.status ?? book.status;
+      const pct =
+        status === "completed"
+          ? 100
+          : clampPercentage(override?.percent_complete ?? book.percent_complete);
+
+      if (status === "completed") completedBooks += 1;
+      weightedSum += pct;
+    }
+
+    return {
+      completedBooks,
+      totalBooks: books.length,
+      weightedCompletionPct: Math.round(weightedSum / books.length),
+    };
+  }, [books, overall, progressByBook]);
 
   return (
-    <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-3 border-b border-border bg-background/90 px-4 backdrop-blur-md sm:px-6">
+    <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-2 border-b border-border bg-background/90 px-4 backdrop-blur-md sm:gap-3 sm:px-6">
       {/* Left: Mobile menu + Global search trigger */}
-      <div className="flex flex-1 items-center gap-2 sm:gap-3 min-w-0">
+      <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
         <button
           type="button"
           onClick={toggleSidebar}
@@ -57,23 +97,25 @@ export function TopBar({ overall }: TopBarProps) {
         </button>
       </div>
 
-      {/* Right: Overall 3-year progress pill + Theme toggle */}
-      <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+      {/* Right: Sync status pill + Overall 3-year progress pill + Theme toggle */}
+      <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
+        <SyncStatusBadge autoInit className="hidden md:inline-flex" />
+
         <div
           className="hidden items-center gap-2.5 rounded-full border border-border bg-surface px-3 py-1.5 sm:flex"
-          title={`Weighted progress: ${overall.weightedCompletionPct}%`}
+          title={`Weighted progress: ${liveOverall.weightedCompletionPct}%`}
         >
-          <span className="text-xs font-medium text-foreground whitespace-nowrap">
-            {overall.completedBooks} / {overall.totalBooks}
+          <span className="whitespace-nowrap text-xs font-medium text-foreground">
+            {liveOverall.completedBooks} / {liveOverall.totalBooks}
           </span>
           <div className="h-1.5 w-16 overflow-hidden rounded-full bg-surface-muted">
             <div
               className="h-full rounded-full bg-primary transition-all duration-300"
-              style={{ width: `${overall.weightedCompletionPct}%` }}
+              style={{ width: `${liveOverall.weightedCompletionPct}%` }}
             />
           </div>
-          <span className="text-[11px] font-semibold text-accent whitespace-nowrap">
-            {overall.weightedCompletionPct}%
+          <span className="whitespace-nowrap text-[11px] font-semibold text-accent">
+            {liveOverall.weightedCompletionPct}%
           </span>
         </div>
 

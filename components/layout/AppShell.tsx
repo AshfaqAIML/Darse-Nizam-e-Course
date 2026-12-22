@@ -51,7 +51,7 @@ export function AppShell({
       </Suspense>
 
       <div className="flex min-h-screen flex-col lg:pl-64">
-        <TopBar overall={overall} />
+        <TopBar overall={overall} books={books} />
         <main className="flex-1 px-4 py-6 sm:px-6 lg:px-8">{children}</main>
       </div>
 
