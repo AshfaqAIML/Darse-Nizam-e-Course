@@ -1,9 +1,9 @@
-# Cloudflare R2 Setup & Streaming Guide
+# Cloudflare R2 Setup & Streaming Guide (Vercel + Next.js)
 
-This guide configures **Cloudflare R2** for zero-egress storage of heavy Dars-e-Nizami PDFs (classical Arabic *Matn*, multi-volume Urdu *Shuruhat*, and past papers) with:
+This guide configures **Cloudflare R2** for zero-egress storage of heavy Dars-e-Nizami PDFs (classical Arabic *Matn*, multi-volume Urdu *Shuruhat*, and past papers) while hosting the Next.js application on **Vercel**:
 
-- **Direct browser `PUT` uploads** via 10-minute presigned URLs (bypasses serverless body size limits).
-- **HTTP byte-range streaming** so `pdfjs-dist` (Prompt 5) loads large books page-by-page without downloading the entire file upfront.
+- **Direct browser `PUT` uploads** via 10-minute presigned URLs (bypasses Vercel's 4.5 MB serverless request body limit so PDFs up to 250 MB upload directly to R2).
+- **HTTP byte-range streaming** so `pdfjs-dist` loads large books page-by-page without downloading the entire file upfront.
 
 ---
 
@@ -11,33 +11,30 @@ This guide configures **Cloudflare R2** for zero-egress storage of heavy Dars-e-
 
 1. Open the **Cloudflare Dashboard** → **R2 Object Storage**.
 2. Click **Create bucket**.
-3. Name it `dars-e-nizami-books` (or match your `R2_BUCKET_NAME` env var).
-4. Leave location on **Automatic** (or pick the closest region).
+3. Name it `dars-e-nizami-books` (matching `R2_BUCKET_NAME`).
+4. Leave location on **Automatic** (or choose the region closest to you).
 
 ---
 
-## 2. Attach a Custom Domain (Recommended for CDN & Byte-Range Streaming)
+## 2. Attach a Custom Domain (Recommended)
 
 1. Inside the bucket, open **Settings** → **Public access** → **Custom Domains**.
-2. Click **Connect Domain** and attach a subdomain such as `books.yourdomain.com`.
-3. Wait for status **Active**. Set this value as `NEXT_PUBLIC_R2_PUBLIC_URL`:
-   ```env
-   NEXT_PUBLIC_R2_PUBLIC_URL=https://books.yourdomain.com
-   ```
-   *(For initial local testing before attaching a custom domain, you can temporarily enable the `r2.dev` public URL under **Public Development URL**.)*
+2. Click **Connect Domain** and bind a subdomain such as `books.yourdomain.com`.
+3. Once status is **Active**, set `NEXT_PUBLIC_R2_PUBLIC_URL=https://books.yourdomain.com` in `.env.local` and Vercel Environment Variables.
+   *(For quick initial testing without a custom domain, enable the temporary `r2.dev` **Public Development URL** instead.)*
 
 ---
 
 ## 3. Configure the R2 Bucket CORS Policy (Copy-Paste JSON)
 
-Inside the bucket, open **Settings** → **CORS Policy** → **Edit CORS Policy**, replace the placeholders with your actual Cloudflare Pages and custom domains, and save:
+Open **R2 Bucket → Settings → CORS Policy → Edit CORS Policy**, replace the two placeholder origins with your live Vercel URL and custom domain, and save:
 
 ```json
 [
   {
     "AllowedOrigins": [
       "https://your-production-domain.com",
-      "https://your-project.pages.dev",
+      "https://your-project.vercel.app",
       "http://localhost:3000"
     ],
     "AllowedMethods": [
@@ -63,77 +60,54 @@ Inside the bucket, open **Settings** → **CORS Policy** → **Edit CORS Policy*
 ]
 ```
 
-### Why each field matters
-- **`PUT`**: Permits direct browser uploads from the Admin Uploader using the presigned URL returned by `POST /api/storage/presign`.
-- **`GET` & `HEAD`**: Required by PDF.js to inspect total file size and stream individual pages.
-- **`AllowedHeaders` (`Range`, `If-None-Match`, `If-Modified-Since`)**: Lets PDF.js send HTTP byte-range and conditional cache requests across origins.
+### Why each field is required
+- **`PUT`**: Permits direct browser uploads from `/admin` using presigned URLs issued by `POST /api/storage/presign`.
+- **`GET` & `HEAD`**: Required by PDF.js to inspect total file length and fetch individual page chunks.
+- **`AllowedHeaders` (`Content-Type`, `Range`, `If-None-Match`, `If-Modified-Since`)**: Required for `Content-Type: application/pdf` on `PUT` and HTTP byte-range `GET` requests.
 - **`ExposeHeaders` (`Accept-Ranges`, `Content-Range`, `Content-Length`, `ETag`)**: Without exposing these headers in CORS, browsers hide them from JavaScript and PDF.js falls back to downloading the full PDF instead of streaming page-by-page.
-- **`Content-Type` on `PUT`**: Because `lib/r2.ts` signs `ContentType: "application/pdf"`, the browser upload request must send `Content-Type: application/pdf`.
 
 ---
 
 ## 4. Create a Scoped R2 API Token
 
-1. In **R2 Object Storage** → **Manage R2 API Tokens** → **Create API token**.
+1. Go to **R2 Object Storage** → **Manage R2 API Tokens** → **Create API token**.
 2. Permissions: **Object Read & Write**.
-3. Specify bucket(s): select **Apply to specific buckets only** → `dars-e-nizami-books`.
-4. Copy the generated credentials into `.env.local` (local dev) and **Cloudflare Pages → Settings → Environment Variables** (production):
+3. Apply strictly to **Specify bucket(s) only** → `dars-e-nizami-books`.
+4. Copy into `.env.local` and **Vercel → Settings → Environment Variables**:
    - `R2_ACCOUNT_ID`
    - `R2_ACCESS_KEY_ID`
    - `R2_SECRET_ACCESS_KEY`
    - `R2_BUCKET_NAME=dars-e-nizami-books`
    - `NEXT_PUBLIC_R2_PUBLIC_URL=https://books.yourdomain.com`
-   - Optional: `R2_MAX_UPLOAD_MB=250`
 
-Never prefix `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `ADMIN_PASSWORD`, or `SESSION_SECRET` with `NEXT_PUBLIC_`.
-
----
-
-## 5. Enable `nodejs_compat` on Cloudflare Pages
-
-`@aws-sdk/client-s3` runs cleanly on the Cloudflare Pages Edge Runtime when the `nodejs_compat` compatibility flag is active:
-
-1. In **Cloudflare Pages** → select your project → **Settings** → **Runtime** (or **Functions**) → **Compatibility flags**.
-2. Add `nodejs_compat` to both **Production** and **Preview**.
-3. For local preview with Wrangler, include `compatibility_flags = ["nodejs_compat"]` in `wrangler.toml` (added in Prompt 7).
+Never expose `R2_ACCESS_KEY_ID` or `R2_SECRET_ACCESS_KEY` with a `NEXT_PUBLIC_` prefix.
 
 ---
 
-## 6. Recommended Cloudflare Cache Rule (Custom Domain)
+## 5. Recommended Cloudflare Cache Rule (Custom Domain)
 
-To accelerate repeated PDF reads while allowing clean replacements without year-long stale caches, create a **Cache Rule** on `books.yourdomain.com`:
-
+Under your Cloudflare zone for `books.yourdomain.com`, add a **Cache Rule**:
 - **Match**: Hostname equals `books.yourdomain.com` and URI Path starts with `/books/`
 - **Cache eligibility**: Eligible for cache
-- **Edge TTL**: Ignore cache-control header and use `1 day` (or `7 days` once PDFs are finalized)
+- **Edge TTL**: `1 day` (or `7 days` once books are finalized)
 - **Browser TTL**: `4 hours`
 
-Whenever you replace a PDF at the same deterministic object key, purge that single URL under **Caching → Configuration → Purge by URL**.
+If you replace a PDF at the same object key, purge that single URL under **Caching → Configuration → Purge by URL**.
 
 ---
 
-## 7. Quick Verification (`curl`)
+## 6. Quick Byte-Range & CORS Verification (`curl`)
 
-After uploading your first PDF (e.g. `books/year-2/semester-3/fiqh/mukhtasar-al-quduri-matn.pdf`):
-
-### Verify HTTP Byte-Range Streaming (`206 Partial Content`)
 ```bash
+# Verify 206 Partial Content byte-range streaming
 curl -sS -D - -o /dev/null \
   -H "Range: bytes=0-1023" \
   "https://books.yourdomain.com/books/year-2/semester-3/fiqh/mukhtasar-al-quduri-matn.pdf"
-```
-Expected headers:
-- `HTTP/2 206`
-- `accept-ranges: bytes`
-- `content-range: bytes 0-1023/...`
-- `content-length: 1024`
 
-### Verify CORS Preflight (`PUT` & `Range`)
-```bash
+# Verify CORS preflight exposes Range headers for your Vercel origin
 curl -sS -D - -o /dev/null -X OPTIONS \
-  -H "Origin: https://your-production-domain.com" \
+  -H "Origin: https://your-project.vercel.app" \
   -H "Access-Control-Request-Method: GET" \
   -H "Access-Control-Request-Headers: Range" \
   "https://books.yourdomain.com/books/year-2/semester-3/fiqh/mukhtasar-al-quduri-matn.pdf"
 ```
-Expected headers include `access-control-allow-origin` and `access-control-expose-headers` listing `Accept-Ranges, Content-Range, Content-Length`.

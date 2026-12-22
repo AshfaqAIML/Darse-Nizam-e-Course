@@ -16,7 +16,7 @@ import type {
   PdfAsset,
 } from "@/types/curriculum";
 
-export const runtime = "edge";
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
